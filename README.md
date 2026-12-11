@@ -11,8 +11,8 @@ Trình phát video chạy trên máy cho Windows, macOS và Linux: phụ đề t
 | Máy | Tệp |
 |---|---|
 | Windows 10/11 (64-bit) | `TAKI-VIDEO-PLAYER-Setup-<phiên bản>-x64.exe` |
-| macOS, máy chip Apple (M1–M4) | `TAKI-VIDEO-PLAYER-<phiên bản>-mac-arm64.zip` |
-| macOS, máy Intel | `TAKI-VIDEO-PLAYER-<phiên bản>-mac-x64.zip` |
+| macOS, máy chip Apple (M1–M4) | `TAKI-VIDEO-PLAYER-<phiên bản>-mac-arm64.dmg` |
+| macOS, máy Intel | `TAKI-VIDEO-PLAYER-<phiên bản>-mac-x64.dmg` |
 | Ubuntu, Debian, Linux Mint | `taki-video-player_<phiên bản>_amd64.deb` |
 | Các bản Linux khác | `TAKI-VIDEO-PLAYER-<phiên bản>-x86_64.AppImage` |
 
@@ -42,36 +42,33 @@ Gỡ cài đặt: **Settings → Apps → Installed apps → TAKI VIDEO PLAYER �
 
 Bản macOS chưa được Apple ký nên cần mở khoá một lần trong Terminal.
 
-1. Giải nén tệp `.zip` (Safari thường tự giải nén) để có **TAKI VIDEO PLAYER.app**, rồi kéo vào thư mục **Applications**.
-2. Mở **Terminal** (bấm `⌘ Space`, gõ "Terminal"), chạy lần lượt hai lệnh:
+1. Mở tệp `.dmg` vừa tải, kéo **TAKI VIDEO PLAYER** vào thư mục **Applications** trong cửa sổ hiện ra, rồi đẩy đĩa ra (Eject).
+2. Mở **Terminal** (bấm `⌘ Space`, gõ "Terminal"), chạy lệnh:
 
 ```bash
 xattr -cr "/Applications/TAKI VIDEO PLAYER.app"
 ```
 
-```bash
-codesign --force --deep --sign - "/Applications/TAKI VIDEO PLAYER.app"
-```
-
 3. Mở ứng dụng từ Launchpad hoặc thư mục Applications. Nếu macOS vẫn chặn: vào **System Settings → Privacy & Security**, kéo xuống, bấm **Open Anyway**.
 
-Gặp thông báo "TAKI VIDEO PLAYER is damaged and can't be opened" là do chưa chạy bước 2, không phải tệp bị hỏng.
+Gặp thông báo "TAKI VIDEO PLAYER is damaged and can't be opened" hay "Apple could not verify…" là do chưa chạy bước 2, không phải tệp bị hỏng.
 
 ## Cài đặt trên Linux
 
 - Ubuntu, Debian, Linux Mint: `sudo apt install ./taki-video-player_<phiên bản>_amd64.deb`
 - Bản Linux khác: cho phép chạy tệp AppImage (`chmod +x TAKI-VIDEO-PLAYER-*.AppImage`) rồi mở nó.
+- Ubuntu không cài sẵn ffmpeg. Muốn xem chương video, chọn phụ đề nhúng và track âm thanh trong tệp MKV/MP4, cài thêm rồi mở lại ứng dụng: `sudo apt install ffmpeg`. Thiếu ffmpeg thì ứng dụng vẫn phát video và báo rõ phần nào cần ffmpeg.
 
 ## Tuỳ chọn: ffmpeg
 
-Không có ffmpeg ứng dụng vẫn phát video bình thường. Cài thêm ffmpeg thì có chương video, chọn được track âm thanh và phụ đề nhúng, xem được thông tin kỹ thuật của tệp. Trên Mac: `brew install ffmpeg`, rồi mở ứng dụng bằng lệnh `open -a "TAKI VIDEO PLAYER"` để ứng dụng tìm thấy ffmpeg.
+Không có ffmpeg ứng dụng vẫn phát video bình thường. Cài thêm ffmpeg thì có chương video, chọn được track âm thanh và phụ đề nhúng, xem được thông tin kỹ thuật của tệp. Trên Ubuntu, Debian: `sudo apt install ffmpeg`. Trên Windows: `winget install Gyan.FFmpeg`. Trên Mac: `brew install ffmpeg`, rồi mở ứng dụng bằng lệnh `open -a "TAKI VIDEO PLAYER"` để ứng dụng tìm thấy ffmpeg.
 
 ## Kiểm tra tệp tải về
 
 Mỗi bản phát hành kèm tệp `SHA256SUMS.txt`. Trên Windows, mở PowerShell ở thư mục chứa tệp vừa tải rồi chạy:
 
 ```powershell
-Get-FileHash .\TAKI-VIDEO-PLAYER-Setup-1.1.0-x64.exe -Algorithm SHA256
+Get-FileHash .\TAKI-VIDEO-PLAYER-Setup-1.1.1-x64.exe -Algorithm SHA256
 ```
 
 Trên macOS, Linux: `shasum -a 256 <tên tệp>`. Kết quả phải trùng với dòng tương ứng trong `SHA256SUMS.txt`.
