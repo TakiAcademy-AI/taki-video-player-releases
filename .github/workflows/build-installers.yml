@@ -1,0 +1,396 @@
+name: Dựng bản cài
+# Dựng bản cài TAKI VIDEO PLAYER từ mã nguồn private rồi đính vào bản phát hành của repo này.
+# Repo này public nên GitHub Actions miễn phí. Mã nguồn lấy bằng secret SOURCE_TOKEN (token đọc được repo nguồn),
+# chỉ nằm trong máy build (persist-credentials: false), không đưa lên repo hay bản phát hành.
+# Kiểm thử, dựng, đóng gói và chạy thử theo .github/workflows/ci.yml của mã nguồn. Mỗi bản cài được cài / mở thử
+# trên đúng hệ điều hành của nó (phát video mẫu có phụ đề tiếng Việt rồi thoát sạch) trước khi đính kèm.
+# Chạy tay: Actions → "Dựng bản cài" → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Tag, nhánh hoặc mã commit của mã nguồn (vd main; ghi mã commit để dựng lại đúng một bản)"
+        required: true
+        default: main
+      release_tag:
+        description: "Bản phát hành ở repo này để đính bản cài vào (phải khớp version trong package.json, vd v1.1.1)"
+        required: true
+        default: v1.1.1
+      targets:
+        description: "Nền tảng cần dựng, cách nhau dấu cách: windows linux macos-intel macos-arm64"
+        required: true
+        default: "windows linux macos-intel macos-arm64"
+      publish:
+        description: "Đính vào bản phát hành (đặt làm bản mới nhất) sau khi chạy thử đạt"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22"
+  PLAYWRIGHT_VERSION: "1.63.0"
+  # homepage trong package.json nguồn trỏ về repo private: thay bằng repo này để không lộ ra trong gói cài
+  HOMEPAGE: https://github.com/TakiAcademy-AI/taki-video-player-releases
+
+jobs:
+  test:
+    name: Kiểm thử (unit + E2E trên Electron và web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          # Bỏ qua release/ (bộ cài cũ đã commit, ~400 MB): không cần để dựng. Ảnh trong docs/design/source/assets
+          # dùng để tạo media kiểm thử (npm run fixtures)
+          sparse-checkout: |
+            src
+            build
+            scripts
+            fixtures
+            test
+            docs/design/source/assets
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: src/package-lock.json }
+      - name: Phiên bản khớp release_tag
+        id: ver
+        working-directory: src
+        env: { TAG: "${{ inputs.release_tag }}" }
+        run: |
+          V=$(node -p "require('./package.json').version")
+          echo "Mã nguồn: $V · release_tag: $TAG"
+          [ "v$V" = "$TAG" ] || { echo "::error::package.json là $V, không khớp release_tag $TAG"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb >/dev/null
+      - run: npm ci --no-audit --no-fund
+        working-directory: src
+      - name: Unit test (lõi nghiệp vụ)
+        working-directory: src
+        run: npm test
+      - name: Playwright + Google Chrome (có H.264/AAC cho test web)
+        working-directory: src
+        run: npm i --no-save --no-audit --no-fund playwright@${{ env.PLAYWRIGHT_VERSION }} && npx playwright install --with-deps chrome
+      - run: npm run fixtures
+        working-directory: src
+      - name: E2E (Electron thật + web)
+        working-directory: src
+        run: xvfb-run -a npm run test:e2e
+        env: { PW_CHANNEL: chrome }
+
+  windows:
+    needs: test
+    if: contains(inputs.targets, 'windows')
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      V: ${{ needs.test.outputs.version }}
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          sparse-checkout: |
+            src
+            build
+            scripts
+            fixtures
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: src/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+        working-directory: src
+      - name: Cài makensis
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
+          "MAKENSIS=C:\Program Files (x86)\NSIS\makensis.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Dựng bộ cài NSIS
+        working-directory: src
+        run: npm run dist:win
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+      - name: Cài thử ở chế độ im lặng, mở thử bản đã cài
+        working-directory: src
+        shell: pwsh
+        run: |
+          npm i --no-save --no-audit --no-fund playwright@$env:PLAYWRIGHT_VERSION
+          $setup = "dist\TAKI-VIDEO-PLAYER-Setup-$env:V-x64.exe"
+          if (-not (Test-Path $setup)) { Get-ChildItem dist; throw "Không thấy $setup" }
+          $p = Start-Process -FilePath (Resolve-Path $setup) -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Bộ cài thoát với mã $($p.ExitCode)" }
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\TAKI VIDEO PLAYER\TAKI VIDEO PLAYER.exe"
+          if (-not (Test-Path $exe)) { throw "Không thấy app sau khi cài: $exe" }
+          (Get-Item $exe).VersionInfo | Format-List ProductName, ProductVersion, FileVersion
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\anh" | Out-Null
+          node scripts/smoke-packaged.mjs $exe "$env:RUNNER_TEMP\anh\windows.png"
+          if ($LASTEXITCODE -ne 0) { throw "Chạy thử bản đã cài không đạt" }
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\out" | Out-Null
+          Copy-Item $setup "$env:GITHUB_WORKSPACE\out\"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\out"
+      - uses: actions/upload-artifact@v4
+        with: { name: installer-windows, retention-days: 3, if-no-files-found: error, path: out/*.exe }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: anh-windows, retention-days: 3, path: "${{ runner.temp }}/anh", if-no-files-found: ignore }
+
+  linux:
+    needs: test
+    if: contains(inputs.targets, 'linux')
+    runs-on: ubuntu-22.04   # cùng bản Ubuntu với máy kiểm thử của tester
+    timeout-minutes: 30
+    env:
+      V: ${{ needs.test.outputs.version }}
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          sparse-checkout: |
+            src
+            build
+            scripts
+            fixtures
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: src/package-lock.json }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb fakeroot desktop-file-utils >/dev/null
+      - run: npm ci --no-audit --no-fund
+        working-directory: src
+      - name: Dựng .AppImage và .deb
+        working-directory: src
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+        run: |
+          npx electron-builder --linux AppImage deb --x64 --publish never -c.extraMetadata.homepage="$HOMEPAGE"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          mv dist/*.AppImage "$GITHUB_WORKSPACE/out/TAKI-VIDEO-PLAYER-$V-x86_64.AppImage"
+          mv dist/*.deb "$GITHUB_WORKSPACE/out/taki-video-player_${V}_amd64.deb"
+          ls -la "$GITHUB_WORKSPACE/out"
+      - run: npm i --no-save --no-audit --no-fund playwright@${{ env.PLAYWRIGHT_VERSION }}
+        working-directory: src
+      - name: Cài thử .deb, mở thử, gỡ thử
+        working-directory: src
+        run: |
+          DEB="$GITHUB_WORKSPACE/out/taki-video-player_${V}_amd64.deb"
+          dpkg-deb -I "$DEB"
+          [ "$(dpkg-deb -f "$DEB" Version)" = "$V" ]
+          sudo apt-get install -y -qq "$DEB" >/dev/null
+          for f in $(dpkg -L taki-video-player | grep '/usr/share/applications/.*\.desktop$'); do desktop-file-validate "$f"; done
+          APP=$(readlink -f "$(command -v taki-video-player)"); echo "Đã cài: $APP"
+          mkdir -p "$RUNNER_TEMP/anh"
+          xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/smoke-packaged.mjs "$APP" "$RUNNER_TEMP/anh/linux-deb.png"
+          sudo apt-get remove -y -qq taki-video-player >/dev/null
+          hash -r
+          if command -v taki-video-player >/dev/null; then echo "::error::Gỡ gói xong vẫn còn lệnh taki-video-player"; exit 1; fi
+      - name: Chạy thử AppImage
+        working-directory: src
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1" }
+        run: |
+          IMG="$GITHUB_WORKSPACE/out/TAKI-VIDEO-PLAYER-$V-x86_64.AppImage"
+          chmod +x "$IMG"
+          xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/smoke-packaged.mjs "$IMG" "$RUNNER_TEMP/anh/linux-appimage.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-linux
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            out/*.deb
+            out/*.AppImage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: anh-linux, retention-days: 3, path: "${{ runner.temp }}/anh", if-no-files-found: ignore }
+
+  macos-intel:
+    needs: test
+    if: contains(inputs.targets, 'macos-intel')
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env: { V: "${{ needs.test.outputs.version }}", MAC_ARCH: x64, EXPECT_LIPO: x86_64, DMG_NAME: "TAKI-VIDEO-PLAYER-${{ needs.test.outputs.version }}-mac-x64.dmg" }
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          sparse-checkout: |
+            src
+            build
+            scripts
+            fixtures
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: src/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+        working-directory: src
+      - name: Dựng .dmg (ký ad-hoc trong afterPack của mã nguồn)
+        working-directory: src
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+        run: |
+          npx electron-builder --mac dmg --$MAC_ARCH --publish never -c.extraMetadata.homepage="$HOMEPAGE"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          mv dist/*.dmg "$GITHUB_WORKSPACE/out/$DMG_NAME"
+          ls -la "$GITHUB_WORKSPACE/out"
+      - run: npm i --no-save --no-audit --no-fund playwright@${{ env.PLAYWRIGHT_VERSION }}
+        working-directory: src
+      - name: Mở .dmg, kiểm chữ ký và kiến trúc, chạy thử app bên trong
+        working-directory: src
+        run: |
+          case "$DMG_NAME" in *arm64*|*aarch64*|*universal*) echo "::error::Tên bản Intel không được chứa arm64/aarch64/universal"; exit 1;; esac
+          DMG="$GITHUB_WORKSPACE/out/$DMG_NAME"
+          hdiutil verify "$DMG"
+          MNT="$RUNNER_TEMP/dmg"; APPS="$RUNNER_TEMP/Applications"; mkdir -p "$APPS" "$RUNNER_TEMP/anh"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
+          ls "$MNT"
+          ditto "$MNT/TAKI VIDEO PLAYER.app" "$APPS/TAKI VIDEO PLAYER.app"
+          hdiutil detach "$MNT" >/dev/null
+          APP="$APPS/TAKI VIDEO PLAYER.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP" 2>&1 | grep -E "Signature|Identifier"
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/TAKI VIDEO PLAYER"); echo "Kiến trúc: $ARCHS"; [ "$ARCHS" = "$EXPECT_LIPO" ]
+          echo "Phiên bản: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          echo "macOS tối thiểu: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+          node scripts/smoke-packaged.mjs "$APP/Contents/MacOS/TAKI VIDEO PLAYER" "$RUNNER_TEMP/anh/macos-intel.png"
+      - uses: actions/upload-artifact@v4
+        with: { name: installer-macos-intel, retention-days: 3, if-no-files-found: error, path: out/*.dmg }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: anh-macos-intel, retention-days: 3, path: "${{ runner.temp }}/anh", if-no-files-found: ignore }
+
+  macos-arm64:
+    needs: test
+    if: contains(inputs.targets, 'macos-arm64')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env: { V: "${{ needs.test.outputs.version }}", MAC_ARCH: arm64, EXPECT_LIPO: arm64, DMG_NAME: "TAKI-VIDEO-PLAYER-${{ needs.test.outputs.version }}-mac-arm64.dmg" }
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          sparse-checkout: |
+            src
+            build
+            scripts
+            fixtures
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: src/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+        working-directory: src
+      - name: Dựng .dmg (ký ad-hoc trong afterPack của mã nguồn)
+        working-directory: src
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+        run: |
+          npx electron-builder --mac dmg --$MAC_ARCH --publish never -c.extraMetadata.homepage="$HOMEPAGE"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          mv dist/*.dmg "$GITHUB_WORKSPACE/out/$DMG_NAME"
+          ls -la "$GITHUB_WORKSPACE/out"
+      - run: npm i --no-save --no-audit --no-fund playwright@${{ env.PLAYWRIGHT_VERSION }}
+        working-directory: src
+      - name: Mở .dmg, kiểm chữ ký và kiến trúc, chạy thử app bên trong
+        working-directory: src
+        run: |
+          case "$DMG_NAME" in *arm64*) ;; *) echo "::error::Tên bản chip Apple phải chứa arm64"; exit 1;; esac
+          DMG="$GITHUB_WORKSPACE/out/$DMG_NAME"
+          hdiutil verify "$DMG"
+          MNT="$RUNNER_TEMP/dmg"; APPS="$RUNNER_TEMP/Applications"; mkdir -p "$APPS" "$RUNNER_TEMP/anh"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
+          ls "$MNT"
+          ditto "$MNT/TAKI VIDEO PLAYER.app" "$APPS/TAKI VIDEO PLAYER.app"
+          hdiutil detach "$MNT" >/dev/null
+          APP="$APPS/TAKI VIDEO PLAYER.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP" 2>&1 | grep -E "Signature|Identifier"
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/TAKI VIDEO PLAYER"); echo "Kiến trúc: $ARCHS"; [ "$ARCHS" = "$EXPECT_LIPO" ]
+          echo "Phiên bản: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          echo "macOS tối thiểu: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+          node scripts/smoke-packaged.mjs "$APP/Contents/MacOS/TAKI VIDEO PLAYER" "$RUNNER_TEMP/anh/macos-arm64.png"
+      - uses: actions/upload-artifact@v4
+        with: { name: installer-macos-arm64, retention-days: 3, if-no-files-found: error, path: out/*.dmg }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: anh-macos-arm64, retention-days: 3, path: "${{ runner.temp }}/anh", if-no-files-found: ignore }
+
+  publish:
+    needs: [test, windows, linux, macos-intel, macos-arm64]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+      V: ${{ needs.test.outputs.version }}
+    steps:
+      - name: Lấy ghi chú phát hành từ mã nguồn
+        uses: actions/checkout@v4
+        with:
+          repository: nguyentatkiem/taki-video-player
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+          filter: blob:none
+          sparse-checkout: |
+            .github/release-notes
+      # Chỉ lấy bản đã chạy thử (installer-*), không lấy ảnh chụp chạy thử (anh-*)
+      - uses: actions/download-artifact@v4
+        with: { path: out, pattern: "installer-*", merge-multiple: true }
+      - name: Đính vào bản phát hành (bản mới nhất), cập nhật SHA256SUMS.txt và ghi chú
+        run: |
+          NOTES="$GITHUB_WORKSPACE/src/.github/release-notes/$TAG.md"
+          [ -f "$NOTES" ] || { echo "::error::Mã nguồn chưa có ghi chú phát hành .github/release-notes/$TAG.md"; exit 1; }
+          cd out && ls -la
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O ../old-sums.txt 2>/dev/null || : > ../old-sums.txt
+          sha256sum -- * > ../new-sums.txt
+          # Giữ dòng cũ của tệp không dựng lại lần này, thay dòng của tệp vừa dựng
+          awk 'NR==FNR { fresh[$2]=1; print; next } !($2 in fresh)' ../new-sums.txt ../old-sums.txt | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          { cat "$NOTES"; printf '\n### 🔐 SHA-256\n\n```\n'; cat SHA256SUMS.txt; printf '```\n'; } > ../notes.md
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "TAKI VIDEO PLAYER $V" --notes-file ../notes.md --draft=false --latest
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "TAKI VIDEO PLAYER $V" --notes-file ../notes.md --latest ./*
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url,assets --jq '.url, (.assets[] | "  • " + .name + " (" + (.size|tostring) + " bytes)")'
